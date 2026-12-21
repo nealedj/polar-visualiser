@@ -2,114 +2,130 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content">
   <meta name="description" content="Interactive glider polar curve visualiser — explore sink rate, best glide, MacCready speed-to-fly, ballast and airmass effects for hundreds of gliders.">
-  <meta name="theme-color" content="#1565c0">
+  <meta name="theme-color" content="#103b65">
   <meta property="og:title" content="Glider Polar Visualiser">
   <meta property="og:description" content="Interactive glider polar curve visualiser — explore sink rate, best glide, MacCready speed-to-fly, ballast and airmass effects for hundreds of gliders.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://polars.neale.dev/">
   <title>Glider Polar Visualiser</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%231565c0'/%3E%3Cpath d='M5 13 Q 11 6 17 12 Q 23 18 28 28' fill='none' stroke='%23fff' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23103b65'/%3E%3Cpath d='M5 13 Q 11 6 17 12 Q 23 18 28 28' fill='none' stroke='%23fff' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="./style.css">
 </head>
 <body>
-  <div id="app">
+  <main id="app">
     <header>
-      <h1>Glider Polar Visualiser</h1>
+      <svg aria-hidden="true" viewBox="0 0 26 22" width="26" height="22" fill="none" stroke="currentColor" stroke-linecap="round">
+        <path d="M2 3L24 13" stroke-width="1.5"/>
+        <path d="M5 9C12 6 17 8 24 19" stroke-width="2.6"/>
+        <circle cx="14" cy="8.5" r="2.3" fill="currentColor"/>
+      </svg>
+      <h1>Glider polars</h1>
+      <button id="units" aria-haspopup="dialog" disabled>Units</button>
+      <button id="compare-toggle" disabled>Compare</button>
     </header>
 
-    <div id="controls">
-      <div class="control-group aircraft-group">
-        <label for="aircraft-select"><span class="color-swatch" style="background:var(--color-polar)"></span>Aircraft</label>
-        <div class="aircraft-row">
-          <div class="combo">
-            <input id="aircraft-select" placeholder="Loading polars…"
-                   autocomplete="off" spellcheck="false" disabled>
-            <ul id="aircraft-list" class="combo-list" role="listbox" hidden></ul>
-          </div>
-          <button id="compare-toggle" class="compare-btn" aria-pressed="false">Compare gliders</button>
-        </div>
+    <section id="aircraft" aria-label="Gliders">
+      <button id="primary" class="aircraft" aria-haspopup="dialog" disabled>
+        <span class="name">Loading polars…</span>
+        <span class="metric"></span>
+        <span class="metric"></span>
+      </button>
+      <button id="secondary" class="aircraft second" aria-haspopup="dialog" hidden>
+        <span class="name"></span>
+        <span class="metric"></span>
+        <span class="metric"></span>
+      </button>
+      <div id="single-details">
+        <span>Min sink <strong id="min-sink"></strong></span>
+        <span>Est. stall <strong id="stall"></strong></span>
       </div>
+    </section>
 
-      <div class="control-group aircraft-group" id="compare-aircraft-group" hidden>
-        <label for="compare-aircraft-select"><span class="color-swatch" style="background:var(--color-compare)"></span>Compare aircraft</label>
-        <div class="combo">
-          <input id="compare-aircraft-select" placeholder="Loading…"
-                 autocomplete="off" spellcheck="false" disabled>
-          <ul id="compare-aircraft-list" class="combo-list" role="listbox" hidden></ul>
-        </div>
-      </div>
-
-      <div class="control-group">
-        <fieldset>
-          <legend>Speed units</legend>
-          <label><input type="radio" name="speed-unit" value="kts" checked> kts</label>
-          <label><input type="radio" name="speed-unit" value="kmh"> km/h</label>
-          <label><input type="radio" name="speed-unit" value="mph"> mph</label>
-        </fieldset>
-      </div>
-
-      <div class="control-group">
-        <fieldset>
-          <legend>Sink units</legend>
-          <label><input type="radio" name="sink-unit" value="kts" checked> kts</label>
-          <label><input type="radio" name="sink-unit" value="fts"> ft/min</label>
-          <label><input type="radio" name="sink-unit" value="ms"> m/s</label>
-        </fieldset>
-      </div>
-
-      <div class="control-group slider-group">
-        <label for="airmass-slider">
-          Airmass: <span id="airmass-value">0.0</span> <span class="airmass-unit">kts</span>
-          <span class="slider-hint">(+ = lift)</span>
-        </label>
-        <input type="range" id="airmass-slider" min="-10" max="10" step="0.1" value="0">
-      </div>
-
-      <div class="control-group slider-group">
-        <label for="mc-slider">
-          MacCready: <span id="mc-value">0.0</span> <span class="mc-unit">kts</span>
-        </label>
-        <input type="range" id="mc-slider" min="0" max="10" step="0.1" value="0">
-      </div>
-
-      <div class="control-group slider-group">
-        <label for="ballast-slider">
-          Ballast: <span id="ballast-value">0</span> kg <span id="ballast-max"></span>
-        </label>
-        <input type="range" id="ballast-slider" min="0" max="0" step="1" value="0" disabled>
-      </div>
-
-      <div class="control-group slider-group" id="compare-ballast-group" hidden>
-        <label for="compare-ballast-slider">
-          Compare Ballast: <span id="compare-ballast-value">0</span> kg <span id="compare-ballast-max"></span>
-        </label>
-        <input type="range" id="compare-ballast-slider" min="0" max="0" step="1" value="0" disabled>
-      </div>
-    </div>
-
-    <div id="chart-container">
-      <canvas id="polar-canvas" role="img" aria-label="Glider polar curve chart">
-        Interactive chart of the selected glider's polar curve.
+    <section id="chart-container" aria-label="Polar chart">
+      <canvas id="polar-canvas" role="img" aria-label="Glider polar curves">
+        Use the selected speed controls to explore the curves.
       </canvas>
       <div id="chart-status" role="status">Loading polar data…</div>
-      <div id="tooltip" hidden>
-        <div id="tip-speed"></div>
-        <div id="tip-sink"></div>
-        <div id="tip-compare-sink" hidden></div>
-        <div id="tip-ld"></div>
-        <div id="tip-compare-ld" hidden></div>
+    </section>
+
+    <section id="readout" aria-label="Performance at selected speed" hidden>
+      <div class="stepper" id="speed-controls">
+        <button class="step" id="speed-down" aria-label="Decrease speed">−</button>
+        <div>
+          <label for="speed">Selected speed</label>
+          <output id="speed"></output>
+        </div>
+        <button class="step" id="speed-up" aria-label="Increase speed">+</button>
       </div>
-    </div>
+      <table>
+        <thead>
+          <tr><th scope="col">Aircraft</th><th scope="col">Climb / sink</th><th scope="col">L/D</th></tr>
+        </thead>
+        <tbody>
+          <tr id="primary-row"><th scope="row"><span class="name"></span></th><td></td><td></td></tr>
+          <tr id="secondary-row" class="second" hidden><th scope="row"><span class="name"></span></th><td></td><td></td></tr>
+        </tbody>
+      </table>
+    </section>
 
-    <footer id="attribution">
-      Polar data from the <a href="https://xcsoar.org" target="_blank" rel="noopener">XCSoar</a>
-      project — <a href="https://github.com/XCSoar/XCSoar/blob/master/src/Polar/PolarStore.cpp" target="_blank" rel="noopener">PolarStore.cpp</a>,
-      licensed under <a href="https://www.gnu.org/licenses/old-licenses/gpl-2.0.html" target="_blank" rel="noopener">GPL-2.0</a>.
+    <section id="adjustments" aria-label="Flight settings" hidden></section>
+    <template id="adjustment">
+      <div class="adjustment">
+        <button class="summary" aria-expanded="false">
+          <span class="caption"></span><strong></strong>
+        </button>
+        <div class="editor">
+          <div class="editor-title">
+            <label></label>
+            <button class="done">Done</button>
+          </div>
+          <div class="stepper">
+            <button class="step">−</button>
+            <input type="range">
+            <button class="step">+</button>
+          </div>
+        </div>
+      </div>
+    </template>
+
+    <footer>
+      Polars from <a href="https://xcsoar.org" target="_blank" rel="noopener">XCSoar</a>
+      · <a href="https://github.com/XCSoar/XCSoar/blob/master/src/Polar/PolarStore.cpp" target="_blank" rel="noopener">PolarStore.cpp</a>
+      · <a href="https://www.gnu.org/licenses/old-licenses/gpl-2.0.html" target="_blank" rel="noopener">GPL-2.0</a>
     </footer>
-  </div>
+  </main>
 
+  <dialog id="picker" aria-labelledby="picker-title">
+    <div class="sheet-title">
+      <h2 id="picker-title">Choose glider</h2>
+      <form method="dialog"><button autofocus>Cancel</button></form>
+    </div>
+    <input id="search" type="search" placeholder="Search gliders" aria-label="Search gliders" aria-controls="results"
+           autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search">
+    <p id="no-match" role="status" hidden>No matching gliders</p>
+    <div id="results" role="group" aria-label="Gliders"></div>
+  </dialog>
+
+  <dialog id="unit-sheet" aria-labelledby="unit-title">
+    <div class="sheet-title">
+      <h2 id="unit-title">Units</h2>
+      <form method="dialog"><button>Done</button></form>
+    </div>
+    <fieldset>
+      <legend>Speed</legend>
+      <label><input type="radio" name="speed-unit" value="kts" checked>kt</label>
+      <label><input type="radio" name="speed-unit" value="kmh">km/h</label>
+      <label><input type="radio" name="speed-unit" value="mph">mph</label>
+    </fieldset>
+    <fieldset>
+      <legend>Climb and sink</legend>
+      <label><input type="radio" name="sink-unit" value="kts" checked>kt</label>
+      <label><input type="radio" name="sink-unit" value="fts">ft/min</label>
+      <label><input type="radio" name="sink-unit" value="ms">m/s</label>
+    </fieldset>
+  </dialog>
   <script type="module" src="./app.js"></script>
 </body>
 </html>

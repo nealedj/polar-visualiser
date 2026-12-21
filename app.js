@@ -3,17 +3,18 @@
 const POLAR_URL =
   'https://raw.githubusercontent.com/XCSoar/XCSoar/master/src/Polar/PolarStore.cpp';
 
-const MARGIN = { top: 24, right: 30, bottom: 52, left: 72 };
+const byId = id => document.getElementById(id);
+const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
 
 // Conversion factors from internal units (km/h, m/s) to display units
 const SPEED_UNITS = {
-  kts: { label: 'kts',  factor: 1 / 1.852 },
+  kts: { label: 'kt',  factor: 1 / 1.852 },
   kmh: { label: 'km/h', factor: 1 },
   mph: { label: 'mph',  factor: 1 / 1.60934 },
 };
 
 const SINK_UNITS = {
-  kts: { label: 'kts',   factor: 1 / 0.51444 },
+  kts: { label: 'kt',   factor: 1 / 0.51444 },
   fts: { label: 'ft/min', factor: 60 / 0.3048 },
   ms:  { label: 'm/s',   factor: 1 },
 };
@@ -26,42 +27,27 @@ const SINK_SLIDER = {
   ms:  { step: 0.2,  airmassMin: -5.6,   airmassMax: 5.6,  mcMax: 5.6,  decimals: 1 },
 };
 
-// Resolved once from CSS variables — canvas can't use CSS vars directly
-const C = {
-  polar:   '#1976d2',
-  mc:      '#e53935',
-  hover:   '#2e7d32',
-  grid:    '#e0e0e0',
-  axis:    '#424242',
-  text:    '#212121',
-  zeroline:'#888888',
-  minsink: '#9c27b0',
-  stall:   '#e65100',
-  compare: '#00897b',
-  surface: '#ffffff',
-};
+const C = {}; // chart colours resolved from the active theme
 
 // === APPLICATION STATE ===
 
 const state = {
   polars: [],
   selectedIndex: 0,
-  coeffs: null,        // { a, b, c } — quadratic fit at ref_mass (unballasted)
-  activeCoeffs: null,  // coeffs scaled for current ballast
   ballast_kg: 0,
   airmass_ms: 0,       // m/s, positive = lift
   mc_ms: 0,            // m/s, MacCready setting (positive)
   speedUnit: 'kts',
   sinkUnit: 'kts',
-  hoverPoint: null,    // { v_kmh, w_ms } | null
+  speedKmh: 70 * 1.852, // persistent selection, independent of display units
+  hoverKmh: null,
+  curves: [],
   ranges: null,        // cached axis ranges
   canvasW: 0,
   canvasH: 0,
   // comparison mode
   compareMode: false,
   compareIndex: 0,
-  compareCoeffs: null,
-  compareActiveCoeffs: null,
   compareBallast_kg: 0,
 };
 
@@ -78,8 +64,6 @@ function convertRate(w_ms, unit) {
 
 function speedLabel() { return SPEED_UNITS[state.speedUnit].label; }
 function sinkLabel()  { return SINK_UNITS[state.sinkUnit].label; }
-
-function ktsToMs(kts) { return kts * 0.51444; }
 
 function msToSinkDisp(ms) { return ms * SINK_UNITS[state.sinkUnit].factor; }
 function sinkDispToMs(val) { return val / SINK_UNITS[state.sinkUnit].factor; }
@@ -220,20 +204,7 @@ function applyBallast(coeffs, ref_mass, ballast_kg) {
   return { a: coeffs.a / k, b: coeffs.b, c: coeffs.c * k };
 }
 
-function updateActiveCoeffs() {
-  const entry = state.polars[state.selectedIndex];
-  state.activeCoeffs = applyBallast(state.coeffs, entry.reference_mass, state.ballast_kg);
-}
-
-function updateCompareCoeffs() {
-  if (!state.compareMode || state.compareCoeffs === null) return;
-  const entry = state.polars[state.compareIndex];
-  state.compareActiveCoeffs = applyBallast(
-    state.compareCoeffs, entry.reference_mass, state.compareBallast_kg
-  );
-}
-
-// Estimate stall speed in km/h using wing loading formula, or fallback to v1 × 0.55.
+// Estimate stall speed in km/h from wing loading, with a fallback based on v1.
 // CLmax ≈ 2.0 matches published stall speeds for typical competition gliders.
 function computeStallSpeed(entry, ballast_kg) {
   const g = 9.81, rho = 1.225, CLmax = 2.0;
@@ -273,64 +244,43 @@ function minSinkSpeed(coeffs) {
 // Y axis = vertical rate (bottom → top, negative sink below 0, positive lift above 0)
 
 function chartArea() {
-  return {
-    left:   MARGIN.left,
-    right:  state.canvasW - MARGIN.right,
-    top:    MARGIN.top,
-    bottom: state.canvasH - MARGIN.bottom,
-  };
+  const left = state.sinkUnit === 'fts' ? 54 : 40;
+  return { left, right: state.canvasW - 20, top: 35, bottom: state.canvasH - 32 };
 }
 
-function computeRanges(entry, coeffs) {
-  // X axis starts at v=0 so the Y axis IS the zero-speed axis.
-  // This makes the best-glide line (MC=0) originate from (0,0) at the left axis.
-  const v_min_kmh = 0;
-  let v_max_kmh = entry.v_max_kmh;
-  const stall_kmh = computeStallSpeed(entry, state.ballast_kg);
-
-  // Find worst (most negative) and best (most positive) rate over the visible range,
-  // starting from stall speed so sub-stall extrapolations don't distort the axis.
-  const scan_start = Math.max(stall_kmh, 5);
-  let w_min_ms = polarSink(coeffs, v_max_kmh) + state.airmass_ms;
-  let w_max_ms = polarSink(coeffs, scan_start) + state.airmass_ms;
-  for (let v = scan_start; v <= v_max_kmh; v += 2) {
-    const w = polarSink(coeffs, v) + state.airmass_ms;
-    if (w < w_min_ms) w_min_ms = w;
-    if (w > w_max_ms) w_max_ms = w;
+function makeCurve(index, ballast, secondary) {
+  const entry = state.polars[index];
+  const coeffs = applyBallast(fitPolar(entry), entry.reference_mass, ballast);
+  const stall = computeStallSpeed(entry, ballast);
+  const curve = { entry, coeffs, stall, secondary, color: secondary ? C.compare : C.polar };
+  const optimum = computeMcOptimal(coeffs, state.mc_ms, state.airmass_ms);
+  curve.optimum = optimum && onCurve(curve, optimum.v_opt) ? optimum : null;
+  // Cross-country speed is where the MacCready line meets the zero-rate axis.
+  if (curve.optimum && state.mc_ms > 0 && optimum.w_opt < state.mc_ms) {
+    curve.xc = state.mc_ms * optimum.v_opt / (state.mc_ms - optimum.w_opt);
   }
+  return curve;
+}
 
-  // Envelope comparison glider's curve into the axis ranges
-  if (state.compareMode && state.compareActiveCoeffs) {
-    const cEntry = state.polars[state.compareIndex];
-    const cVmax  = cEntry.v_max_kmh;
-    const cStall = computeStallSpeed(cEntry, state.compareBallast_kg);
-    const cStart = Math.max(cStall, 5);
-    if (cVmax > v_max_kmh) v_max_kmh = cVmax;
-    for (let v = cStart; v <= cVmax; v += 2) {
-      const w = polarSink(state.compareActiveCoeffs, v) + state.airmass_ms;
-      if (w < w_min_ms) w_min_ms = w;
-      if (w > w_max_ms) w_max_ms = w;
-    }
-  }
+function onCurve(curve, v) {
+  return v >= curve.stall && v <= curve.entry.v_max_kmh;
+}
 
-  // Y axis bottom: worst visible sink + 15% padding
-  const w_min_disp = convertRate(w_min_ms, state.sinkUnit) * 1.15;
-  // Y axis top: curve peak or 15% of range for breathing room. The MC anchor
-  // point at (0, mc) is deliberately NOT enveloped — at high MC settings it
-  // would push the polar into the bottom half of the chart; the dashed MC
-  // line simply enters from the top edge instead.
-  const totalNeg = Math.abs(w_min_disp);
-  const curve_top_disp = convertRate(w_max_ms, state.sinkUnit);
-  const w_max_disp = Math.max(totalNeg * 0.15, curve_top_disp * 1.15);
-
+function computeRanges(curves) {
+  const v_max_kmh = Math.max(...curves.map(c => c.entry.v_max_kmh));
+  const slowest = Math.min(...curves.map(c => c.stall));
+  // The endpoints and vertex bound each quadratic exactly. Include the
+  // zero line in strong lift so a rising polar is still visible in full.
+  const rates = curves.flatMap(({ coeffs, stall, entry }) => {
+    const max = entry.v_max_kmh;
+    return [stall, clamp(minSinkSpeed(coeffs), stall, max), max]
+      .map(v => msToSinkDisp(polarSink(coeffs, v) + state.airmass_ms));
+  });
+  const w_min_disp = Math.min(0, ...rates) * 1.15;
   return {
-    v_min_kmh,
-    v_max_kmh,
-    stall_kmh,
-    v_min_disp: 0,   // 0 speed is 0 in every unit
-    v_max_disp: convertSpeed(v_max_kmh, state.speedUnit),
-    w_min_disp,
-    w_max_disp,
+    v_min_kmh: 0, v_max_kmh, slowest,
+    v_min_disp: 0, v_max_disp: convertSpeed(v_max_kmh, state.speedUnit),
+    w_min_disp, w_max_disp: Math.max(-w_min_disp * 0.15, Math.max(...rates) * 1.15),
   };
 }
 
@@ -367,26 +317,16 @@ function resizeCanvas() {
   state.canvasH = rect.height;
   canvas.width  = rect.width  * dpr;
   canvas.height = rect.height * dpr;
-  canvas.style.width  = rect.width  + 'px';
-  canvas.style.height = rect.height + 'px';
+
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 }
 
 function resolveColours() {
   const s = getComputedStyle(document.documentElement);
-  const get = v => s.getPropertyValue(v).trim();
-  const apply = (key, cssVar) => { const v = get(cssVar); if (v) C[key] = v; };
-  apply('polar',   '--color-polar');
-  apply('mc',      '--color-mc');
-  apply('hover',   '--color-hover');
-  apply('grid',    '--color-grid');
-  apply('axis',    '--color-axis');
-  apply('text',    '--color-text');
-  apply('compare', '--color-compare');
-  apply('surface', '--color-surface');
-  apply('zeroline','--color-zeroline');
-  apply('minsink', '--color-minsink');
-  apply('stall',   '--color-stall');
+  for (const [key, token] of Object.entries({
+    polar: 'primary', compare: 'secondary', surface: 'surface', text: 'text',
+    zeroline: 'zero', grid: 'grid', axis: 'muted', mc: 'mc', minsink: 'min', stall: 'stall',
+  })) C[key] = s.getPropertyValue('--' + token).trim();
 }
 
 // === DRAWING ===
@@ -406,10 +346,10 @@ function niceTickInterval(range, targetTicks) {
 function drawGrid(ranges) {
   const { left, right, top, bottom } = chartArea();
   ctx.save();
-  ctx.font = '11px -apple-system, BlinkMacSystemFont, sans-serif';
+  ctx.font = '12px -apple-system, BlinkMacSystemFont, sans-serif';
 
   // --- Vertical grid lines: speed ticks ---
-  const speedTick = niceTickInterval(ranges.v_max_disp - ranges.v_min_disp, 6);
+  const speedTick = niceTickInterval(ranges.v_max_disp - ranges.v_min_disp, Math.min(10, (right - left) / 52));
   const speedStart = Math.ceil(ranges.v_min_disp / speedTick) * speedTick;
 
   ctx.strokeStyle = C.grid;
@@ -431,7 +371,7 @@ function drawGrid(ranges) {
 
   // --- Horizontal grid lines: rate ticks ---
   const rateRange = ranges.w_max_disp - ranges.w_min_disp;
-  const rateTick  = niceTickInterval(rateRange, 6);
+  const rateTick  = niceTickInterval(rateRange, Math.min(8, (bottom - top) / 34));
   const rateStart = Math.ceil(ranges.w_min_disp / rateTick) * rateTick;
 
   ctx.textAlign = 'right';
@@ -486,21 +426,14 @@ function drawAxes(ranges) {
     ctx.fillText('0', left - 6, py0);
   }
 
-  // X axis label: Speed
+
+  ctx.font = '600 12px -apple-system, BlinkMacSystemFont, sans-serif';
   ctx.fillStyle = C.axis;
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'bottom';
-  ctx.fillText(`Speed (${speedLabel()})`, left + (right - left) / 2, state.canvasH - 4);
-
-  // Y axis label: Climb / Sink Rate (rotated)
-  ctx.save();
-  ctx.translate(13, top + (bottom - top) / 2);
-  ctx.rotate(-Math.PI / 2);
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'top';
-  ctx.fillText(`Climb / Sink Rate (${sinkLabel()})`, 0, 0);
-  ctx.restore();
-
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(`Climb / sink (${sinkLabel()})`, 14, 14);
+  ctx.textAlign = 'right';
+  ctx.fillText(`Speed (${speedLabel()})`, state.canvasW - 14, 14);
   ctx.restore();
 }
 
@@ -539,187 +472,6 @@ function drawPolarCurve(ranges, coeffs, color, stallKmh, curveVmax) {
   ctx.restore();
 }
 
-function drawStallMarker(ranges) {
-  const stall_disp = convertSpeed(ranges.stall_kmh, state.speedUnit);
-  const px = toCanvasX(stall_disp, ranges);
-  const { left, right, top, bottom } = chartArea();
-  if (px < left || px > right) return;
-
-  ctx.save();
-
-  // Faint vertical dashed line at estimated stall speed
-  ctx.strokeStyle = C.stall;
-  ctx.lineWidth = 1;
-  ctx.setLineDash([3, 4]);
-  ctx.globalAlpha = 0.45;
-  ctx.beginPath();
-  ctx.moveTo(px, top);
-  ctx.lineTo(px, bottom);
-  ctx.stroke();
-  ctx.setLineDash([]);
-  ctx.globalAlpha = 1;
-
-  // Small label at top of the line
-  ctx.font = '10px -apple-system, BlinkMacSystemFont, sans-serif';
-  ctx.fillStyle = C.stall;
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'top';
-  ctx.fillText('Est. stall', px, top + 3);
-  ctx.fillText(`~${stall_disp.toFixed(0)} ${speedLabel()}`, px, top + 15);
-
-  ctx.restore();
-}
-
-function drawMcLine(ranges, coeffs, color, labelBelow = false) {
-  const mc = computeMcOptimal(coeffs, state.mc_ms, state.airmass_ms);
-  if (!mc) return;
-
-  const { v_opt, w_opt } = mc;
-  const { left, right, top, bottom } = chartArea();
-
-  // MC line passes through (v=0, w=mc_disp) and the tangent point.
-  // Line equation in display space: rate(v) = mc_disp + slope * v
-  const mc_disp    = state.mc_ms * SINK_UNITS[state.sinkUnit].factor;
-  const v_opt_disp = convertSpeed(v_opt, state.speedUnit);
-  const w_opt_disp = convertRate(w_opt, state.sinkUnit);
-
-  if (Math.abs(v_opt_disp) < 1e-9) return;
-  const slope = (w_opt_disp - mc_disp) / v_opt_disp;
-
-  // The true line originates at (v=0, w=mc_disp). v=0 is left of the chart,
-  // so we compute the line's canvas coords for both the left chart boundary
-  // and the right chart boundary, then draw it clipped to the chart area.
-  const rate_at_left  = mc_disp + slope * ranges.v_min_disp;
-  const rate_at_right = mc_disp + slope * ranges.v_max_disp;
-
-  ctx.save();
-  ctx.beginPath();
-  ctx.rect(left, top, right - left, bottom - top);
-  ctx.clip();
-
-  ctx.strokeStyle = color;
-  ctx.lineWidth = 1.5;
-  ctx.setLineDash([6, 5]);
-  ctx.beginPath();
-  ctx.moveTo(toCanvasX(ranges.v_min_disp, ranges), toCanvasY(rate_at_left,  ranges));
-  ctx.lineTo(toCanvasX(ranges.v_max_disp, ranges), toCanvasY(rate_at_right, ranges));
-  ctx.stroke();
-  ctx.setLineDash([]);
-
-  // Tangent point dot
-  const px = toCanvasX(v_opt_disp, ranges);
-  const py = toCanvasY(w_opt_disp, ranges);
-  ctx.beginPath();
-  ctx.arc(px, py, 5, 0, Math.PI * 2);
-  ctx.fillStyle = color;
-  ctx.fill();
-  ctx.restore();
-
-  // Annotation: "Best Glide" at MC=0, "STF" otherwise
-  // Primary: label to the right of tangent point, above.
-  // Compare: label to the left of tangent point, below — avoids overlap.
-  const label = state.mc_ms < 1e-9 ? 'Best Glide' : 'STF';
-  const spd = v_opt_disp.toFixed(1);
-  ctx.save();
-  ctx.font = 'bold 11px -apple-system, BlinkMacSystemFont, sans-serif';
-  ctx.fillStyle = color;
-  ctx.textBaseline = 'top';
-  if (labelBelow) {
-    ctx.textAlign = 'right';
-    const labelX = Math.max(px - 8, MARGIN.left + 4);
-    ctx.fillText(`${label}: ${spd} ${speedLabel()}`, labelX, py + 8);
-  } else {
-    ctx.textAlign = 'left';
-    const labelX = Math.min(px + 8, state.canvasW - MARGIN.right - 4);
-    ctx.fillText(`${label}: ${spd} ${speedLabel()}`, labelX, py - 18);
-  }
-  ctx.restore();
-
-  // Cross-country speed: where the MC line crosses y=0 (zero-rate axis).
-  // From rate(v) = mc_disp + slope*v = 0  →  v_cc = -mc_disp / slope
-  // At MC=0 the crossing is the origin and carries no information — skip it.
-  if (state.mc_ms < 1e-9) return;
-  const v_cc_disp = Math.abs(slope) > 1e-12 ? -mc_disp / slope : 0;
-  const x_cc = toCanvasX(v_cc_disp, ranges);
-  const y0   = toCanvasY(0, ranges);
-
-  if (x_cc >= left && x_cc <= right && y0 >= top && y0 <= bottom) {
-    ctx.save();
-    // Diamond marker on the zero line
-    ctx.beginPath();
-    ctx.moveTo(x_cc,     y0 - 6);
-    ctx.lineTo(x_cc + 5, y0);
-    ctx.lineTo(x_cc,     y0 + 6);
-    ctx.lineTo(x_cc - 5, y0);
-    ctx.closePath();
-    ctx.fillStyle = color;
-    ctx.fill();
-    // Speed label: primary anchors left (text extends right), above zero line.
-    // Compare anchors right (text extends left), below zero line.
-    ctx.font = '10px -apple-system, BlinkMacSystemFont, sans-serif';
-    ctx.fillStyle = color;
-    const v_cc_kmh = v_cc_disp / SPEED_UNITS[state.speedUnit].factor;
-    const ccLabel = state.speedUnit === 'kmh'
-      ? `${v_cc_kmh.toFixed(0)} km/h`
-      : `${v_cc_disp.toFixed(1)} ${speedLabel()} (${v_cc_kmh.toFixed(0)} km/h)`;
-    if (labelBelow) {
-      ctx.textAlign = 'right';
-      ctx.textBaseline = 'top';
-      ctx.fillText(ccLabel, x_cc - 8, y0 + 8);
-    } else {
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'bottom';
-      ctx.fillText(ccLabel, x_cc + 8, y0 - 8);
-    }
-    ctx.restore();
-  }
-}
-
-function drawMinSinkMarker(ranges) {
-  const coeffs = state.activeCoeffs;
-  const v_ms_kmh = minSinkSpeed(coeffs);
-  if (v_ms_kmh < ranges.v_min_kmh || v_ms_kmh > ranges.v_max_kmh) return;
-
-  const w_ms = polarSink(coeffs, v_ms_kmh) + state.airmass_ms;
-  const v_ms_disp = convertSpeed(v_ms_kmh, state.speedUnit);
-  const px = toCanvasX(v_ms_disp, ranges);
-  const py = toCanvasY(convertRate(w_ms, state.sinkUnit), ranges);
-
-  const { left, right, top, bottom } = chartArea();
-  if (px < left || px > right || py < top || py > bottom) return;
-
-  ctx.save();
-
-  // Faint vertical tick to X axis
-  ctx.strokeStyle = C.minsink;
-  ctx.lineWidth = 1;
-  ctx.setLineDash([3, 3]);
-  ctx.globalAlpha = 0.5;
-  ctx.beginPath();
-  ctx.moveTo(px, py);
-  ctx.lineTo(px, bottom);
-  ctx.stroke();
-  ctx.setLineDash([]);
-  ctx.globalAlpha = 1;
-
-  // Circle on the polar curve
-  ctx.beginPath();
-  ctx.arc(px, py, 4, 0, Math.PI * 2);
-  ctx.strokeStyle = C.minsink;
-  ctx.lineWidth = 2;
-  ctx.stroke();
-
-  // Speed label below the circle
-  ctx.font = '10px -apple-system, BlinkMacSystemFont, sans-serif';
-  ctx.fillStyle = C.minsink;
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'top';
-  ctx.fillText('Min sink', px, py + 7);
-  ctx.fillText(`${v_ms_disp.toFixed(1)} ${speedLabel()}`, px, py + 19);
-
-  ctx.restore();
-}
-
 // Best glide ratio in still air: tangent from origin → v = sqrt(c/a)
 function bestGlideRatio(coeffs) {
   const disc = coeffs.c / coeffs.a;
@@ -730,559 +482,478 @@ function bestGlideRatio(coeffs) {
   return (v_kmh / 3.6) / Math.abs(w_ms);
 }
 
-// Fixed legend box (top-right) for compare mode — replaces fragile labels at
-// the curve tails, which sat against the chart edge and could be clipped.
-function drawLegend() {
-  const items = [
-    { color: C.polar,   entry: state.polars[state.selectedIndex], coeffs: state.activeCoeffs },
-    { color: C.compare, entry: state.polars[state.compareIndex],  coeffs: state.compareActiveCoeffs },
-  ];
+function speedText(kmh, digits = 1) {
+  return convertSpeed(kmh, state.speedUnit).toFixed(digits) + ' ' + speedLabel();
+}
 
-  const { right, top } = chartArea();
-  const pad = 10, rowH = 18, swatchW = 18, gap = 7;
+function xAt(kmh) {
+  return toCanvasX(convertSpeed(kmh, state.speedUnit), state.ranges);
+}
 
+function yAt(ms) {
+  return toCanvasY(msToSinkDisp(ms), state.ranges);
+}
+
+function showGuide(x, y, color) {
   ctx.save();
-  ctx.font = '12px -apple-system, BlinkMacSystemFont, sans-serif';
-
-  const texts = items.map(it => {
-    const ld = it.coeffs ? bestGlideRatio(it.coeffs) : null;
-    return ld ? `${it.entry.name} — L/D ${Math.round(ld)}` : it.entry.name;
-  });
-  const textW = Math.max(...texts.map(t => ctx.measureText(t).width));
-  const boxW = pad + swatchW + gap + textW + pad;
-  const boxH = pad * 2 + rowH * items.length - 4;
-  const x = right - boxW - 8;
-  const y = top + 8;
-
-  ctx.globalAlpha = 0.92;
-  ctx.fillStyle = C.surface;
-  ctx.strokeStyle = C.grid;
-  ctx.lineWidth = 1;
+  ctx.strokeStyle = color;
+  ctx.globalAlpha = 0.55;
+  ctx.setLineDash([3, 4]);
   ctx.beginPath();
-  if (ctx.roundRect) ctx.roundRect(x, y, boxW, boxH, 6);
-  else ctx.rect(x, y, boxW, boxH);
-  ctx.fill();
+  ctx.moveTo(x, y);
+  ctx.lineTo(x, chartArea().bottom);
   ctx.stroke();
-  ctx.globalAlpha = 1;
-
-  items.forEach((it, i) => {
-    const cy = y + pad + rowH * i + 5;
-    ctx.strokeStyle = it.color;
-    ctx.lineWidth = 2.5;
-    ctx.beginPath();
-    ctx.moveTo(x + pad, cy);
-    ctx.lineTo(x + pad + swatchW, cy);
-    ctx.stroke();
-
-    ctx.fillStyle = C.text;
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(texts[i], x + pad + swatchW + gap, cy);
-  });
-
   ctx.restore();
 }
 
-function drawHoverMarker(ranges) {
-  const { v_kmh, w_ms } = state.hoverPoint;
-  const px = toCanvasX(convertSpeed(v_kmh, state.speedUnit), ranges);
-  const py = toCanvasY(convertRate(w_ms, state.sinkUnit), ranges);
-
-  const { left, right, top, bottom } = chartArea();
-  if (px < left || px > right || py < top || py > bottom) return;
-
+// Labels stay in the aircraft controls on small screens. A circle and a
+// square identify the aircraft even where their tangent lines coincide.
+function drawTangent(curve) {
+  const { optimum, color, secondary } = curve;
+  if (!optimum) return;
+  const { v_opt, w_opt } = optimum;
+  const { left, top, right, bottom } = chartArea();
+  const slope = (w_opt - state.mc_ms) / v_opt;
+  const ink = state.compareMode ? color : C.mc;
   ctx.save();
-  ctx.strokeStyle = C.hover;
-  ctx.lineWidth = 1;
-  ctx.setLineDash([3, 3]);
-  ctx.globalAlpha = 0.6;
   ctx.beginPath();
-  // Vertical line at hover speed
-  ctx.moveTo(px, top);
-  ctx.lineTo(px, bottom);
-  // Horizontal line at hover rate
-  ctx.moveTo(left, py);
-  ctx.lineTo(right, py);
+  ctx.rect(left, top, right - left, bottom - top);
+  ctx.clip();
+  ctx.setLineDash([6, 5]);
+  ctx.strokeStyle = ink;
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(left, yAt(state.mc_ms));
+  ctx.lineTo(right, yAt(state.mc_ms + slope * state.ranges.v_max_kmh));
   ctx.stroke();
   ctx.setLineDash([]);
-  ctx.globalAlpha = 1;
-
+  ctx.fillStyle = ink;
+  const x = xAt(v_opt), y = yAt(w_opt);
   ctx.beginPath();
-  ctx.arc(px, py, 5, 0, Math.PI * 2);
-  ctx.fillStyle = C.hover;
+  if (secondary) ctx.rect(x - 4, y - 4, 8, 8);
+  else ctx.arc(x, y, 4.5, 0, 2 * Math.PI);
   ctx.fill();
+  if (state.canvasW >= 720 && state.canvasH >= 350) {
+    ctx.font = 'bold 12px sans-serif';
+    const label = (state.mc_ms ? 'STF ' : 'Best glide ') + speedText(v_opt);
+    const width = ctx.measureText(label).width;
+    const lx = clamp(secondary ? x - width - 9 : x + 9, left + 2, right - width - 2);
+    ctx.fillText(label, lx, clamp(y + (secondary ? 19 : -10), top + 13, bottom - 3));
+  }
+  if (curve.xc) {
+    ctx.translate(xAt(curve.xc), yAt(0));
+    ctx.rotate(Math.PI / 4);
+    ctx.fillRect(-4, -4, 8, 8);
+  }
   ctx.restore();
 }
 
-// === MAIN REDRAW ===
+function drawSingleGuides(curve) {
+  const { coeffs, stall } = curve;
+  showGuide(xAt(stall), chartArea().top, C.stall);
+  const v = minSinkSpeed(coeffs);
+  if (!onCurve(curve, v)) return;
+  const x = xAt(v), y = yAt(polarSink(coeffs, v) + state.airmass_ms);
+  showGuide(x, y, C.minsink);
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(x, y, 4, 0, 2 * Math.PI);
+  ctx.strokeStyle = C.minsink;
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.restore();
+}
+
+function readingAt(curve, kmh) {
+  if (!onCurve(curve, kmh)) return null;
+  const rate = polarSink(curve.coeffs, kmh) + state.airmass_ms;
+  const ratio = rate < -0.01 ? (kmh / 3.6 / -rate).toFixed(1) : '—';
+  return { rate, ratio };
+}
+
+function drawSelection(kmh, readings) {
+  const { left, top, right, bottom } = chartArea();
+  const x = xAt(kmh);
+  ctx.save();
+  ctx.strokeStyle = C.text;
+  ctx.setLineDash([4, 4]);
+  ctx.lineWidth = 1.25;
+  ctx.beginPath();
+  ctx.moveTo(x, top);
+  ctx.lineTo(x, bottom);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.lineWidth = 2;
+  ctx.fillStyle = C.surface;
+  for (const reading of readings) {
+    if (!reading) continue;
+    ctx.beginPath();
+    ctx.arc(x, yAt(reading.rate), 5, 0, 2 * Math.PI);
+    ctx.fill();
+    ctx.stroke();
+  }
+  // Put the badge on the end of the guide furthest from the readings.
+  const nearBottom = readings.some(r => r && yAt(r.rate) > bottom - 40);
+  const y = nearBottom ? top + 3 : bottom - 26;
+  const label = selectedSpeedText(kmh);
+  ctx.font = 'bold 12px sans-serif';
+  const width = ctx.measureText(label).width + 16;
+  const bx = clamp(x - width / 2, left, right - width);
+  ctx.fillStyle = C.text;
+  ctx.beginPath();
+  if (ctx.roundRect) ctx.roundRect(bx, y, width, 23, 6);
+  else ctx.rect(bx, y, width, 23);
+  ctx.fill();
+  ctx.fillStyle = C.surface;
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = 'center';
+  ctx.fillText(label, bx + width / 2, y + 12);
+  ctx.restore();
+}
+
+function selectedSpeedText(kmh) {
+  return speedText(kmh).replace(/\.0 /, ' ');
+}
+
+function updateReadout(kmh, readings) {
+  byId('speed').textContent = selectedSpeedText(kmh);
+  byId('speed-down').disabled = state.speedKmh <= state.ranges.slowest;
+  byId('speed-up').disabled = state.speedKmh >= state.ranges.v_max_kmh;
+  readings.forEach((reading, i) => {
+    const row = byId(i ? 'secondary-row' : 'primary-row');
+    const rate = row.cells[1], ratio = row.cells[2];
+    rate.classList.toggle('outside', !reading);
+    if (reading) {
+      const value = msToSinkDisp(reading.rate);
+      rate.textContent = (value > 0 ? '+' : '') + value.toFixed(state.sinkUnit === 'fts' ? 0 : 2) + ' ' + sinkLabel();
+      ratio.textContent = reading.ratio;
+    } else {
+      rate.textContent = 'Outside curve';
+      ratio.textContent = '—';
+    }
+  });
+}
 
 function redraw() {
-  if (!state.activeCoeffs || state.canvasW === 0) return;
-
+  if (!state.ranges) return;
+  const kmh = state.hoverKmh ?? state.speedKmh;
+  const readings = state.curves.map(c => readingAt(c, kmh));
+  updateReadout(kmh, readings);
+  if (state.canvasW < 120 || state.canvasH < 100) return;
   ctx.clearRect(0, 0, state.canvasW, state.canvasH);
-
-  const entry  = state.polars[state.selectedIndex];
-  const ranges = computeRanges(entry, state.activeCoeffs);
-  state.ranges = ranges;
-
-  drawGrid(ranges);
-  drawAxes(ranges);
-
-  const primaryStall = computeStallSpeed(entry, state.ballast_kg);
-
-  if (!state.compareMode) drawStallMarker(ranges);
-
-  drawPolarCurve(ranges, state.activeCoeffs, C.polar,
-                 primaryStall, entry.v_max_kmh);
-
-  if (state.compareMode && state.compareActiveCoeffs) {
-    const cEntry = state.polars[state.compareIndex];
-    const cStall = computeStallSpeed(cEntry, state.compareBallast_kg);
-    drawPolarCurve(ranges, state.compareActiveCoeffs, C.compare,
-                   cStall, cEntry.v_max_kmh);
+  drawGrid(state.ranges);
+  drawAxes(state.ranges);
+  for (const c of state.curves) {
+    drawPolarCurve(state.ranges, c.coeffs, c.color, c.stall, c.entry.v_max_kmh);
+    drawTangent(c);
   }
-
-  drawMcLine(ranges, state.activeCoeffs, state.compareMode ? C.polar : C.mc);
-  if (state.compareMode && state.compareActiveCoeffs) {
-    drawMcLine(ranges, state.compareActiveCoeffs, C.compare, true);
-  }
-  if (!state.compareMode) drawMinSinkMarker(ranges);
-  if (state.compareMode) drawLegend();
-  if (state.hoverPoint) drawHoverMarker(ranges);
+  if (!state.compareMode) drawSingleGuides(state.curves[0]);
+  drawSelection(kmh, readings);
 }
 
-// === TOOLTIP ===
-
-const tooltip       = document.getElementById('tooltip');
-const tipSpeed      = document.getElementById('tip-speed');
-const tipSink       = document.getElementById('tip-sink');
-const tipCompareSink = document.getElementById('tip-compare-sink');
-const tipLd          = document.getElementById('tip-ld');
-const tipCompareLd   = document.getElementById('tip-compare-ld');
-
-function showTooltip(px, py, v_kmh, w_ms) {
-  const rateDisp = convertRate(w_ms, state.sinkUnit);
-  const sign = rateDisp >= 0 ? '+' : '';
-  tipSpeed.textContent = `${convertSpeed(v_kmh, state.speedUnit).toFixed(1)} ${speedLabel()}`;
-  tipSink.textContent  = `${sign}${rateDisp.toFixed(2)} ${sinkLabel()}`;
-
-  const v_ms = v_kmh / 3.6;
-
-  if (state.compareMode && state.compareActiveCoeffs) {
-    const cw_ms = polarSink(state.compareActiveCoeffs, v_kmh) + state.airmass_ms;
-    const cRateDisp = convertRate(cw_ms, state.sinkUnit);
-    const cSign = cRateDisp >= 0 ? '+' : '';
-    tipCompareSink.textContent = `${cSign}${cRateDisp.toFixed(2)} ${sinkLabel()}`;
-    tipCompareSink.removeAttribute('hidden');
-    const cLd = cw_ms < -0.01 ? (v_ms / Math.abs(cw_ms)).toFixed(1) : '—';
-    tipCompareLd.textContent = `L/D: ${cLd}`;
-    tipCompareLd.removeAttribute('hidden');
-    tooltip.classList.add('comparing');
-  } else {
-    tipCompareSink.setAttribute('hidden', '');
-    tipCompareLd.setAttribute('hidden', '');
-    tooltip.classList.remove('comparing');
-  }
-
-  // L/D: forward speed (m/s) divided by sink speed (m/s), only meaningful when sinking
-  const ld = w_ms < -0.01 ? (v_ms / Math.abs(w_ms)).toFixed(1) : '—';
-  tipLd.textContent = `L/D: ${ld}`;
-
-  const container = document.getElementById('chart-container');
-  const cw = container.clientWidth;
-  let lx = px + 14;
-  let ly = py - 64;
-  if (lx + 130 > cw) lx = px - 140;
-  if (ly < 4) ly = py + 10;
-
-  tooltip.style.left = `${lx}px`;
-  tooltip.style.top  = `${ly}px`;
-  tooltip.removeAttribute('hidden');
-}
-
-function hideTooltip() {
-  tooltip.setAttribute('hidden', '');
-}
-
-// === INTERACTION ===
-
-function handlePointer(e) {
-  if (!state.activeCoeffs || !state.ranges) return;
-
-  const rect = canvas.getBoundingClientRect();
-  const px = e.clientX - rect.left;
-  const py = e.clientY - rect.top;
-  const { left, right, top, bottom } = chartArea();
-
-  if (px < left || px > right || py < top || py > bottom) {
-    if (state.hoverPoint) { state.hoverPoint = null; redraw(); hideTooltip(); }
-    return;
-  }
-
-  // Convert pointer X → speed → find sink on polar at that speed.
-  // Clamp to [stall_kmh, v_max_kmh] so hover follows only the drawn curve.
-  const speedDisp = fromCanvasX(px, state.ranges);
-  const v_kmh = Math.max(
-    state.ranges.stall_kmh,
-    Math.min(state.ranges.v_max_kmh, speedDisp / SPEED_UNITS[state.speedUnit].factor)
-  );
-  const w_ms = polarSink(state.activeCoeffs, v_kmh) + state.airmass_ms;
-
-  state.hoverPoint = { v_kmh, w_ms };
+// Track a speed, never a cached sink value. A change of aircraft, ballast,
+// air mass or display unit always recomputes both rows from that speed.
+function selectSpeed(kmh) {
+  state.hoverKmh = null;
+  state.speedKmh = clamp(kmh, state.ranges.slowest, state.ranges.v_max_kmh);
   redraw();
-  showTooltip(px, py, v_kmh, w_ms);
+  scheduleHashUpdate();
 }
 
-// Touch: tap-to-show/hide, drag-to-track. Mouse: hover as normal.
-const DRAG_THRESHOLD = 8;
-let touchStartPos = null;
-let touchDragging  = false;
+function stepSpeed(direction) {
+  selectSpeed(state.speedKmh + direction / SPEED_UNITS[state.speedUnit].factor);
+}
 
-canvas.addEventListener('pointerdown', (e) => {
-  if (e.pointerType === 'mouse') { handlePointer(e); return; }
-  touchStartPos = { x: e.clientX, y: e.clientY };
-  touchDragging  = false;
-  canvas.setPointerCapture(e.pointerId);
-});
+function initChart() {
+  byId('speed-down').addEventListener('click', () => stepSpeed(-1));
+  byId('speed-up').addEventListener('click', () => stepSpeed(1));
 
-canvas.addEventListener('pointermove', (e) => {
-  if (e.pointerType === 'mouse') { handlePointer(e); return; }
-  if (!touchStartPos) return;
-  const dx = e.clientX - touchStartPos.x;
-  const dy = e.clientY - touchStartPos.y;
-  if (!touchDragging && Math.hypot(dx, dy) > DRAG_THRESHOLD) touchDragging = true;
-  if (touchDragging) handlePointer(e);
-});
-
-canvas.addEventListener('pointerup', (e) => {
-  if (e.pointerType !== 'touch') return;
-  if (!touchDragging) {
-    // Tap: toggle visibility
-    if (state.hoverPoint) {
-      state.hoverPoint = null; redraw(); hideTooltip();
-    } else {
-      handlePointer(e);
+  function locate(event, drag) {
+    const x = event.clientX - canvas.getBoundingClientRect().left;
+    const displaySpeed = fromCanvasX(x, state.ranges);
+    // Touch snaps to whole units. Mouse hover retains sub-unit precision.
+    const kmh = (drag ? Math.round(displaySpeed) : displaySpeed) / SPEED_UNITS[state.speedUnit].factor;
+    if (drag) selectSpeed(kmh);
+    else {
+      state.hoverKmh = clamp(kmh, state.ranges.slowest, state.ranges.v_max_kmh);
+      redraw();
     }
   }
-  touchStartPos = null;
-  touchDragging  = false;
-});
 
-canvas.addEventListener('pointercancel', () => {
-  touchStartPos = null; touchDragging = false;
-});
-
-canvas.addEventListener('pointerleave', (e) => {
-  if (e.pointerType === 'touch') return; // touch manages its own lifecycle
-  state.hoverPoint = null; redraw(); hideTooltip();
-});
-
-// === UI CONTROLS ===
-
-function updateSliderLabels() {
-  const airmassSlider = document.getElementById('airmass-slider');
-  const mcSlider      = document.getElementById('mc-slider');
-  const airmassDisp = parseFloat(airmassSlider.value);
-  const mcDisp      = parseFloat(mcSlider.value);
-  const dec = SINK_SLIDER[state.sinkUnit].decimals;
-
-  const airmassText = (airmassDisp >= 0 ? '+' : '') + airmassDisp.toFixed(dec);
-  const mcText      = mcDisp.toFixed(dec);
-  document.getElementById('airmass-value').textContent = airmassText;
-  document.getElementById('mc-value').textContent = mcText;
-  airmassSlider.setAttribute('aria-valuetext', `${airmassText} ${sinkLabel()}`);
-  mcSlider.setAttribute('aria-valuetext', `${mcText} ${sinkLabel()}`);
-
-  document.querySelectorAll('.airmass-unit, .mc-unit').forEach(el => {
-    el.textContent = sinkLabel();
+  canvas.addEventListener('pointerdown', event => {
+    if (!event.isPrimary || event.button !== 0) return;
+    canvas.setPointerCapture(event.pointerId);
+    locate(event, true);
+  });
+  canvas.addEventListener('pointermove', event => {
+    if (!event.isPrimary) return;
+    if (canvas.hasPointerCapture(event.pointerId)) locate(event, true);
+    else if (event.pointerType === 'mouse') locate(event, false);
+  });
+  canvas.addEventListener('pointerleave', () => {
+    if (state.hoverKmh != null) {
+      state.hoverKmh = null;
+      redraw();
+    }
   });
 }
 
-function updateSliderConfigs() {
-  const cfg = SINK_SLIDER[state.sinkUnit];
-  const airmassSlider = document.getElementById('airmass-slider');
-  const mcSlider = document.getElementById('mc-slider');
-
-  airmassSlider.min   = cfg.airmassMin;
-  airmassSlider.max   = cfg.airmassMax;
-  airmassSlider.step  = cfg.step;
-  airmassSlider.value = msToSinkDisp(state.airmass_ms);
-
-  mcSlider.min   = 0;
-  mcSlider.max   = cfg.mcMax;
-  mcSlider.step  = cfg.step;
-  mcSlider.value = msToSinkDisp(state.mc_ms);
-
-  // The browser snaps slider values to the step grid — read them back so
-  // the chart always matches what the labels show.
-  state.airmass_ms = sinkDispToMs(parseFloat(airmassSlider.value));
-  state.mc_ms      = sinkDispToMs(parseFloat(mcSlider.value));
+// === AIRCRAFT AND UNIT SHEETS ===
+function searchKey(text) {
+  return text.toLowerCase().replace(/[\s\u2010-\u2015-]/g, '');
 }
 
-function gliderIndexByName(text) {
-  const needle = text.trim().toLowerCase();
-  return state.polars.findIndex(p => p.name.toLowerCase() === needle);
+function gliderIndexByName(name) {
+  // Preserve an exact match in old shared URLs before relaxing separators.
+  const exact = state.polars.findIndex(p => p.name === name);
+  if (exact >= 0) return exact;
+  const key = searchKey(name);
+  return state.polars.findIndex(p => searchKey(p.name) === key);
 }
 
-// Custom combobox: the full glider list opens on focus (scrolled to the
-// current selection), filters as you type, and commits on click or Enter.
-// A native <datalist> is not used because browsers filter its suggestions
-// by the field's current value and may not open it on click at all.
-function initGliderPicker(input, listEl, getIndex, onPick) {
-  let items  = [];   // visible entries: { idx, el }
-  let active = -1;   // keyboard-highlighted position in items
+function initPicker() {
+  const dialog = byId('picker');
+  const input = byId('search');
+  const results = byId('results');
+  let secondary = false;
+  let options = [];
 
-  input.removeAttribute('disabled');
-  input.value = state.polars[getIndex()].name;
-  input.setAttribute('role', 'combobox');
-  input.setAttribute('aria-autocomplete', 'list');
-  input.setAttribute('aria-expanded', 'false');
-
-  function close() {
-    listEl.hidden = true;
-    input.setAttribute('aria-expanded', 'false');
-    active = -1;
-  }
-
-  function revert() {
-    input.value = state.polars[getIndex()].name;
-  }
-
-  function pick(idx) {
-    if (idx !== getIndex()) onPick(idx);
-    revert();
-    close();
-  }
-
-  function setActive(i) {
-    if (active >= 0 && items[active]) items[active].el.classList.remove('active');
-    active = i;
-    if (i >= 0 && items[i]) {
-      items[i].el.classList.add('active');
-      items[i].el.scrollIntoView({ block: 'nearest' });
+  function choose(index) {
+    if (secondary) {
+      if (state.compareIndex !== index) state.compareBallast_kg = 0;
+      state.compareIndex = index;
+      state.compareMode = true;
+    } else {
+      if (state.selectedIndex !== index) state.ballast_kg = 0;
+      state.selectedIndex = index;
     }
+    dialog.close();
+    refresh();
   }
 
-  function render(filter) {
-    const needle = filter.trim().toLowerCase();
-    active = -1;
-    items = [];
-    listEl.replaceChildren();
-    state.polars.forEach((p, idx) => {
-      if (needle && !p.name.toLowerCase().includes(needle)) return;
-      const li = document.createElement('li');
-      li.setAttribute('role', 'option');
-      li.textContent = p.name;
-      // mousedown (not click) so it fires before the input's blur
-      li.addEventListener('mousedown', (e) => {
-        e.preventDefault();
-        pick(idx);
-        input.blur();
-      });
-      listEl.appendChild(li);
-      items.push({ idx, el: li });
+  function render() {
+    const key = searchKey(input.value);
+    const current = secondary ? state.compareIndex : state.selectedIndex;
+    const fragment = document.createDocumentFragment();
+    options = [];
+    state.polars.forEach((entry, index) => {
+      if (!searchKey(entry.name).includes(key)) return;
+      const button = document.createElement('button');
+      button.textContent = entry.name;
+      if (index === current && (!secondary || state.compareMode)) button.setAttribute('aria-current', 'true');
+      button.addEventListener('click', () => choose(index));
+      options.push(button);
+      fragment.append(button);
     });
-    listEl.hidden = items.length === 0;
-    input.setAttribute('aria-expanded', String(!listEl.hidden));
+    results.replaceChildren(fragment);
+    results.scrollTop = 0;
+    byId('no-match').hidden = options.length !== 0;
   }
 
-  function openFull() {
-    input.select();
-    render('');
-    setActive(items.findIndex(it => it.idx === getIndex()));
+  function open(compare) {
+    closeEditor();
+    secondary = compare;
+    byId('picker-title').textContent = compare ? 'Compare with' : 'Choose glider';
+    input.value = '';
+    render();
+    dialog.showModal();
+    // On phones allow browsing before the virtual keyboard takes up space.
+    if (window.matchMedia('(pointer: fine)').matches) input.focus();
+    results.querySelector('[aria-current]')?.scrollIntoView({ block: 'center' });
   }
 
-  input.addEventListener('focus', openFull);
-  input.addEventListener('click', () => { if (listEl.hidden) openFull(); });
-
-  input.addEventListener('input', () => render(input.value));
-
-  input.addEventListener('blur', () => { revert(); close(); });
-
-  input.addEventListener('keydown', (e) => {
-    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+  input.addEventListener('input', render);
+  input.addEventListener('keydown', e => {
+    if (e.isComposing) return;
+    if (e.key === 'Enter' && input.value.trim()) {
       e.preventDefault();
-      if (listEl.hidden) { render(input.value); return; }
-      if (e.key === 'ArrowDown') setActive(Math.min(active + 1, items.length - 1));
-      else setActive(Math.max(active - 1, 0));
-    } else if (e.key === 'Enter') {
+      const exact = options.find(b => searchKey(b.textContent) === searchKey(input.value));
+      (exact || options[0])?.click();
+    } else if (e.key === 'ArrowDown') {
       e.preventDefault();
-      if (active >= 0 && items[active]) {
-        pick(items[active].idx);
-      } else {
-        const exact = gliderIndexByName(input.value);
-        if (exact >= 0) pick(exact);
-        else if (items.length === 1) pick(items[0].idx);
+      options[0]?.focus();
+    }
+  });
+  results.addEventListener('keydown', e => {
+    if (!['ArrowDown', 'ArrowUp'].includes(e.key)) return;
+    e.preventDefault();
+    const next = options.indexOf(e.target) + (e.key === 'ArrowDown' ? 1 : -1);
+    if (next < 0) input.focus();
+    else options[next]?.focus();
+  });
+
+  byId('primary').addEventListener('click', () => open(false));
+  byId('secondary').addEventListener('click', () => open(true));
+  byId('compare-toggle').addEventListener('click', () => {
+    if (!state.compareMode) return open(true);
+    closeEditor();
+    state.compareMode = false;
+    refresh();
+  });
+}
+
+function initUnits() {
+  byId('units').addEventListener('click', () => {
+    closeEditor();
+    byId('unit-sheet').showModal();
+  });
+  for (const radio of document.querySelectorAll('input[type="radio"]')) {
+    const key = radio.name === 'speed-unit' ? 'speedUnit' : 'sinkUnit';
+    radio.checked = radio.value === state[key];
+    radio.addEventListener('change', () => {
+      if (!radio.checked) return;
+      state[key] = radio.value;
+      refresh();
+    });
+  }
+  for (const dialog of document.querySelectorAll('dialog')) {
+    dialog.addEventListener('click', e => {
+      if (e.target !== dialog) return;
+      const r = dialog.getBoundingClientRect();
+      if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) {
+        dialog.close();
       }
-      input.blur();
-    } else if (e.key === 'Escape') {
-      revert();
-      close();
-    }
-  });
-}
-
-function initControls() {
-  initGliderPicker(
-    document.getElementById('aircraft-select'),
-    document.getElementById('aircraft-list'),
-    () => state.selectedIndex,
-    (idx) => {
-      state.selectedIndex = idx;
-      state.coeffs = fitPolar(state.polars[idx]);
-      state.ballast_kg = 0;
-      updateActiveCoeffs();
-      updateBallastSlider();
-      state.hoverPoint = null;
-      hideTooltip();
-      redraw();
-      scheduleHashUpdate();
-    }
-  );
-
-  document.querySelectorAll('input[name="speed-unit"]').forEach(r => {
-    r.checked = r.value === state.speedUnit;
-    r.addEventListener('change', () => {
-      if (!r.checked) return;
-      state.speedUnit = r.value;
-      redraw();
-      scheduleHashUpdate();
     });
-  });
-
-  document.querySelectorAll('input[name="sink-unit"]').forEach(r => {
-    r.checked = r.value === state.sinkUnit;
-    r.addEventListener('change', () => {
-      if (!r.checked) return;
-      state.sinkUnit = r.value;
-      updateSliderConfigs();
-      updateSliderLabels();
-      redraw();
-      scheduleHashUpdate();
-    });
-  });
-
-  document.getElementById('airmass-slider').addEventListener('input', function () {
-    state.airmass_ms = sinkDispToMs(parseFloat(this.value));
-    updateSliderLabels();
-    redraw();
-    scheduleHashUpdate();
-  });
-
-  document.getElementById('mc-slider').addEventListener('input', function () {
-    state.mc_ms = sinkDispToMs(parseFloat(this.value));
-    updateSliderLabels();
-    redraw();
-    scheduleHashUpdate();
-  });
-
-  document.getElementById('ballast-slider').addEventListener('input', function () {
-    state.ballast_kg = parseInt(this.value, 10);
-    document.getElementById('ballast-value').textContent = state.ballast_kg;
-    this.setAttribute('aria-valuetext', `${state.ballast_kg} kg of ${this.max} kg`);
-    updateActiveCoeffs();
-    redraw();
-    scheduleHashUpdate();
-  });
-
-  updateBallastSlider();
-  updateSliderConfigs();
-  updateSliderLabels();
-  initCompareControls();
-}
-
-function initCompareControls() {
-  const toggle      = document.getElementById('compare-toggle');
-  const group       = document.getElementById('compare-aircraft-group');
-  const inputEl     = document.getElementById('compare-aircraft-select');
-  const ballastGrp  = document.getElementById('compare-ballast-group');
-  const ballastSldr = document.getElementById('compare-ballast-slider');
-  const ballastVal  = document.getElementById('compare-ballast-value');
-  const ballastMax  = document.getElementById('compare-ballast-max');
-
-  // Default compare glider, unless one was already restored from the URL
-  if (!state.compareMode) {
-    state.compareIndex = state.polars.length > 1 ? 1 : 0;
-  }
-
-  // Preserves state.compareBallast_kg (clamped to the new glider's max)
-  function loadCompareGlider() {
-    const cEntry = state.polars[state.compareIndex];
-    const max = cEntry.max_ballast || 0;
-    state.compareBallast_kg = Math.min(state.compareBallast_kg, max);
-    state.compareCoeffs = fitPolar(cEntry);
-    updateCompareCoeffs();
-    ballastSldr.max      = max;
-    ballastSldr.value    = state.compareBallast_kg;
-    ballastSldr.disabled = max === 0;
-    ballastSldr.setAttribute('aria-valuetext', `${state.compareBallast_kg} kg of ${max} kg`);
-    ballastVal.textContent = String(state.compareBallast_kg);
-    ballastMax.textContent = max > 0 ? `/ ${max} kg` : '(none)';
-  }
-
-  initGliderPicker(
-    inputEl,
-    document.getElementById('compare-aircraft-list'),
-    () => state.compareIndex,
-    (idx) => {
-      state.compareIndex = idx;
-      state.compareBallast_kg = 0;
-      loadCompareGlider();
-      redraw();
-      scheduleHashUpdate();
-    }
-  );
-
-  function setCompareVisible(on) {
-    toggle.setAttribute('aria-pressed', String(on));
-    group.hidden      = !on;
-    ballastGrp.hidden = !on;
-  }
-
-  toggle.addEventListener('click', () => {
-    state.compareMode = !state.compareMode;
-    setCompareVisible(state.compareMode);
-    if (state.compareMode) {
-      loadCompareGlider();
-    } else {
-      state.compareCoeffs       = null;
-      state.compareActiveCoeffs = null;
-    }
-    state.hoverPoint = null;
-    hideTooltip();
-    redraw();
-    scheduleHashUpdate();
-  });
-
-  ballastSldr.addEventListener('input', function () {
-    state.compareBallast_kg = parseInt(this.value, 10);
-    ballastVal.textContent = state.compareBallast_kg;
-    this.setAttribute('aria-valuetext', `${state.compareBallast_kg} kg of ${this.max} kg`);
-    updateCompareCoeffs();
-    redraw();
-    scheduleHashUpdate();
-  });
-
-  // Restore compare mode from the URL hash
-  if (state.compareMode) {
-    setCompareVisible(true);
-    loadCompareGlider();
   }
 }
 
-// Preserves state.ballast_kg (clamped to the glider's max) so restored URL
-// state survives; callers that want a reset zero state.ballast_kg first.
-function updateBallastSlider() {
-  const entry  = state.polars[state.selectedIndex];
-  const max    = entry.max_ballast || 0;
-  const slider = document.getElementById('ballast-slider');
-  state.ballast_kg = Math.min(state.ballast_kg, max);
-  slider.max   = max;
-  slider.value = state.ballast_kg;
-  slider.disabled = max === 0;
-  slider.setAttribute('aria-valuetext', `${state.ballast_kg} kg of ${max} kg`);
-  document.getElementById('ballast-value').textContent = String(state.ballast_kg);
-  document.getElementById('ballast-max').textContent   = max > 0 ? `/ ${max} kg` : '(none)';
+// === FLIGHT SETTINGS ===
+// Each range lives in just one place. Narrow screens expand one editor
+// in the bottom row while desktop shows the same sliders side by side.
+const adjustments = [];
+const adjustmentBar = byId('adjustments');
+
+function closeEditor(restoreFocus = false) {
+  adjustmentBar.classList.remove('editing');
+  for (const { root, summary } of adjustments) {
+    if (!root.classList.contains('open')) continue;
+    root.classList.remove('open');
+    summary.setAttribute('aria-expanded', 'false');
+    if (restoreFocus) summary.focus();
+  }
+}
+
+function addAdjustment(id, key, name, aircraft = null) {
+  const root = byId('adjustment').content.firstElementChild.cloneNode(true);
+  const summary = root.querySelector('.summary');
+  const editor = root.querySelector('.editor');
+  const slider = root.querySelector('input');
+  const label = root.querySelector('label');
+  const [minus, plus] = root.querySelectorAll('.step');
+  if (aircraft !== null) root.classList.add(aircraft ? 'second' : 'first');
+  slider.id = id + '-slider';
+  label.htmlFor = slider.id;
+  editor.id = id + '-editor';
+  summary.setAttribute('aria-controls', editor.id);
+  summary.addEventListener('click', () => {
+    adjustmentBar.classList.add('editing');
+    root.classList.add('open');
+    summary.setAttribute('aria-expanded', 'true');
+    slider.focus({ preventScroll: true });
+  });
+  root.querySelector('.done').addEventListener('click', () => closeEditor(true));
+
+  function applyValue() {
+    const value = slider.valueAsNumber;
+    state[key] = aircraft === null ? sinkDispToMs(value) : value;
+    refresh();
+  }
+  slider.addEventListener('input', applyValue);
+  minus.addEventListener('click', () => { slider.stepDown(); applyValue(); });
+  plus.addEventListener('click', () => { slider.stepUp(); applyValue(); });
+  adjustmentBar.append(root);
+
+  function update() {
+    const isRate = aircraft === null;
+    const entry = state.curves[aircraft]?.entry;
+    root.hidden = !isRate && !entry?.max_ballast;
+    if (root.hidden) return;
+    const air = id === 'airmass';
+    const cfg = SINK_SLIDER[state.sinkUnit];
+    const unit = isRate ? sinkLabel() : 'kg';
+    const display = isRate ? msToSinkDisp(state[key]) : state[key];
+    // A rate selected in ft/min can exceed the usual scale in kt or m/s.
+    // Keep it reachable until the pilot returns to the standard range.
+    const step = isRate ? cfg.step : 1;
+    const extent = Math.ceil(Math.abs(display) / step - 1e-6) * step;
+    slider.min = air ? Math.min(cfg.airmassMin, -extent) : 0;
+    slider.max = isRate ? Math.max(air ? cfg.airmassMax : cfg.mcMax, extent) : entry.max_ballast;
+    slider.step = step;
+    slider.value = display;
+    // Switching units moves the thumb to the nearest tick, without
+    // changing the actual air mass or MacCready setting.
+    const decimals = isRate ? cfg.decimals : 0;
+    const value = (air && display > 0 ? '+' : '') + display.toFixed(decimals) + ' ' + unit;
+    const fullName = isRate ? name : entry.name + ' ballast';
+    root.querySelector('.caption').textContent = name;
+    root.querySelector('strong').textContent = value;
+    summary.setAttribute('aria-label', fullName + ' ' + value);
+    summary.title = fullName;
+    const hint = isRate ? (air ? ' (+ lift)' : '') : ' / ' + entry.max_ballast + ' kg';
+    label.textContent = fullName + ' ' + value + hint;
+    slider.setAttribute('aria-valuetext', value);
+    minus.setAttribute('aria-label', 'Decrease ' + fullName);
+    plus.setAttribute('aria-label', 'Increase ' + fullName);
+    minus.disabled = slider.valueAsNumber <= Number(slider.min);
+    plus.disabled = slider.valueAsNumber >= Number(slider.max);
+  }
+  adjustments.push({ root, summary, update });
+}
+
+function initAdjustments() {
+  addAdjustment('airmass', 'airmass_ms', 'Air mass');
+  addAdjustment('mc', 'mc_ms', 'MacCready');
+  addAdjustment('ballast', 'ballast_kg', 'Ballast', 0);
+  addAdjustment('compare-ballast', 'compareBallast_kg', 'Ballast', 1);
+  adjustmentBar.addEventListener('keydown', e => {
+    if (e.key === 'Escape') closeEditor(true);
+  });
+  window.matchMedia('(min-width: 1100px) and (min-height: 541px)')
+    .addEventListener('change', () => closeEditor());
+}
+
+function updateAircraft(curve) {
+  const { entry, secondary, optimum, coeffs, stall } = curve;
+  const id = secondary ? 'secondary' : 'primary';
+  const button = byId(id);
+  const row = byId(id + '-row');
+  button.querySelector('.name').textContent = entry.name;
+  row.querySelector('.name').textContent = entry.name;
+  row.title = entry.name;
+  const [speed, detail] = button.querySelectorAll('.metric');
+  function metric(row, label, value) {
+    const strong = document.createElement('strong');
+    strong.textContent = value;
+    row.replaceChildren(label, strong);
+  }
+  metric(speed, state.mc_ms ? 'Speed to fly' : 'Best glide', optimum ? speedText(optimum.v_opt) : '—');
+  const ld = bestGlideRatio(coeffs);
+  if (state.mc_ms) {
+    metric(detail, 'XC speed', curve.xc ? speedText(curve.xc) : '—');
+  } else {
+    metric(detail, state.airmass_ms ? 'Still-air L/D' : 'Best L/D', ld ? ld.toFixed(1) : '—');
+  }
+  button.title = entry.name + (ld ? ' · Best L/D ' + ld.toFixed(1) : '');
+  if (!secondary) {
+    const v = minSinkSpeed(coeffs);
+    byId('min-sink').textContent = onCurve(curve, v) ? speedText(v) : '—';
+    byId('stall').textContent = speedText(stall, 0);
+  }
+}
+
+function refresh(save = true) {
+  state.hoverKmh = null;
+  state.curves = [makeCurve(state.selectedIndex, state.ballast_kg, false)];
+  if (state.compareMode) state.curves.push(makeCurve(state.compareIndex, state.compareBallast_kg, true));
+  state.ranges = computeRanges(state.curves);
+  state.speedKmh = clamp(state.speedKmh, state.ranges.slowest, state.ranges.v_max_kmh);
+  byId('compare-toggle').textContent = state.compareMode ? 'End compare' : 'Compare';
+  byId('secondary').hidden = byId('secondary-row').hidden = !state.compareMode;
+  byId('single-details').hidden = state.compareMode;
+  state.curves.forEach(updateAircraft);
+  adjustments.forEach(a => a.update());
+  redraw();
+  if (save) scheduleHashUpdate();
 }
 
 // === URL STATE ===
@@ -1293,9 +964,12 @@ function applyHashState() {
   const params = new URLSearchParams(location.hash.slice(1));
 
   const su = params.get('su');
-  if (su && SPEED_UNITS[su]) state.speedUnit = su;
+  if (Object.hasOwn(SPEED_UNITS, su)) state.speedUnit = su;
   const zu = params.get('zu');
-  if (zu && SINK_UNITS[zu]) state.sinkUnit = zu;
+  if (Object.hasOwn(SINK_UNITS, zu)) state.sinkUnit = zu;
+
+  const v = parseFloat(params.get('v'));
+  if (Number.isFinite(v)) state.speedKmh = v;
 
   const g = params.get('g');
   if (g) {
@@ -1303,16 +977,13 @@ function applyHashState() {
     if (idx >= 0) state.selectedIndex = idx;
   }
 
-  const cfg = SINK_SLIDER[state.sinkUnit];
+  // Links store rates in m/s regardless of which unit was used to set them.
+  const maxRate = Math.max(...Object.entries(SINK_SLIDER).map(
+    ([unit, cfg]) => cfg.airmassMax / SINK_UNITS[unit].factor));
   const am = parseFloat(params.get('am'));
-  if (Number.isFinite(am)) {
-    state.airmass_ms = Math.max(sinkDispToMs(cfg.airmassMin),
-                                Math.min(sinkDispToMs(cfg.airmassMax), am));
-  }
+  if (Number.isFinite(am)) state.airmass_ms = clamp(am, -maxRate, maxRate);
   const mc = parseFloat(params.get('mc'));
-  if (Number.isFinite(mc)) {
-    state.mc_ms = Math.max(0, Math.min(sinkDispToMs(cfg.mcMax), mc));
-  }
+  if (Number.isFinite(mc)) state.mc_ms = clamp(mc, 0, maxRate);
 
   const b = parseInt(params.get('b'), 10);
   if (Number.isFinite(b)) {
@@ -1338,10 +1009,11 @@ function applyHashState() {
 function updateHash() {
   const p = new URLSearchParams();
   p.set('g', state.polars[state.selectedIndex].name);
+  p.set('v', state.speedKmh.toFixed(5)); // km/h in every unit system
   p.set('su', state.speedUnit);
   p.set('zu', state.sinkUnit);
-  if (state.airmass_ms !== 0) p.set('am', state.airmass_ms.toFixed(3));
-  if (state.mc_ms > 0)        p.set('mc', state.mc_ms.toFixed(3));
+  if (state.airmass_ms !== 0) p.set('am', state.airmass_ms.toFixed(7));
+  if (state.mc_ms > 0)        p.set('mc', state.mc_ms.toFixed(7));
   if (state.ballast_kg > 0)   p.set('b', String(state.ballast_kg));
   if (state.compareMode) {
     p.set('cmp', '1');
@@ -1375,37 +1047,33 @@ async function init() {
   resolveColours();
   resizeCanvas();
 
-  // Redraw whenever the chart container changes size — not just on window
-  // resize: toggling compare mode grows the control bar and shrinks the chart.
-  const ro = new ResizeObserver(debounce(() => { resizeCanvas(); redraw(); }, 100));
+  const ro = new ResizeObserver(() => { resizeCanvas(); redraw(); });
   ro.observe(canvas.parentElement);
 
   window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
-    resolveColours(); redraw();
+    resolveColours();
+    if (state.ranges) refresh(false);
   });
 
-  setStatus('Loading polar data…');
   try {
-    state.polars = await loadPolars();
-    if (state.polars.length === 0) throw new Error('No polars parsed');
-
-    const defaultIdx = state.polars.findIndex(p => p.name.startsWith('Discus'));
-    state.selectedIndex = defaultIdx >= 0 ? defaultIdx : 0;
-
+    state.polars = (await loadPolars()).filter(p => fitPolar(p));
+    if (!state.polars.length) throw new Error('No valid polars');
+    state.selectedIndex = Math.max(0, gliderIndexByName('Discus'));
+    state.compareIndex = state.polars.length > 1 ? 1 : 0;
     applyHashState();
 
-    state.coeffs = fitPolar(state.polars[state.selectedIndex]);
-    updateActiveCoeffs();
-
+    initPicker();
+    initUnits();
+    initAdjustments();
+    initChart();
+    byId('readout').hidden = adjustmentBar.hidden = false;
+    byId('primary').disabled = byId('units').disabled = byId('compare-toggle').disabled = false;
+    refresh(false);
     clearStatus();
-    initControls();
-    redraw();
   } catch (err) {
-    console.error('Failed to load polars:', err);
-    setStatus('Failed to load polar data — check your connection and reload the page.');
-    const input = document.getElementById('aircraft-select');
-    input.placeholder = 'Error loading polars';
-    input.disabled = true;
+    console.error('Failed to load polar data:', err);
+    setStatus('Could not load polar data. Check your connection and reload the page.');
+    byId('primary').querySelector('.name').textContent = 'Gliders unavailable';
   }
 }
 
